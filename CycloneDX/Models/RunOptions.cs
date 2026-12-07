@@ -21,6 +21,9 @@ namespace CycloneDX.Models
 {
     public class RunOptions
     {
+        public string nugetConfigPath { get; set; }
+        public string[] excludeProjectRegexes { get; set; }
+
         public string SolutionOrProjectFile { get; set; }
         public string runtime { get; set; }
         public string framework { get; set; }
@@ -29,18 +32,16 @@ namespace CycloneDX.Models
         public bool json { get; set; }
         public bool excludeDev { get; set; }
         public bool excludeTestProjects { get; set; }
-        public string[] excludeProjectRegexes { get; set; }
         public bool includeProjectReferences { get; set; }
         public string baseUrl { get; set; }
         public string baseUrlUserName { get; set; }
         public string baseUrlUSP { get; set; }
         public bool isPasswordClearText { get; set; }
-        public string nugetConfigPath { get; set; }
         public bool scanProjectReferences { get; set; }
         public bool noSerialNumber { get; set; }
         public string githubUsername { get; set; }
         public string githubT { get; set; }
-        public string githubBT { get; set; }
+        public string githubBT { get; set; }        
         public bool enableGithubLicenses { get; set; }
         public bool disablePackageRestore { get; set; }
         public bool disableHashComputation { get; set; }

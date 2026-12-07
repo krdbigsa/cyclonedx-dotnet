@@ -30,11 +30,18 @@ namespace CycloneDX.Services
     {
         private IFileSystem _fileSystem;
         private IProjectFileService _projectFileService;
+        private readonly string[] _excludeProjectRegexes;
 
         public SolutionFileService(IFileSystem fileSystem, IProjectFileService projectFileService)
+            : this(fileSystem, projectFileService, null)
+        {
+        }
+
+        internal SolutionFileService(IFileSystem fileSystem, IProjectFileService projectFileService, string[] excludeProjectRegexes)
         {
             _fileSystem = fileSystem;
             _projectFileService = projectFileService;
+            _excludeProjectRegexes = excludeProjectRegexes;
         }
 
         /// <summary>
@@ -42,7 +49,7 @@ namespace CycloneDX.Services
         /// </summary>
         /// <param name="solutionFilePath"></param>
         /// <returns></returns>
-        public async Task<HashSet<string>> GetSolutionProjectReferencesAsync(string solutionFilePath, string[] excludeProjectRegexes)
+        public async Task<HashSet<string>> GetSolutionProjectReferencesAsync(string solutionFilePath)
         {
             var solutionFolder = _fileSystem.Path.GetDirectoryName(solutionFilePath);
             var projects = new HashSet<string>();
@@ -67,26 +74,7 @@ namespace CycloneDX.Services
                 }
             }
 
-            if (excludeProjectRegexes.Length > 0)
-            {
-                var excludedProjects = projects
-                    .Where(project => excludeProjectRegexes.Any(r => Regex.IsMatch(project, r)))
-                    .ToHashSet();
-
-                if (excludedProjects.Count > 0)
-                {
-                    Console.WriteLine();
-                    Console.WriteLine("» Excluded projects by provided regexes:");
-                    foreach (var project in excludedProjects)
-                    {
-                        Console.WriteLine($"  {project}");
-                    }
-
-                    await Console.Out.FlushAsync().ConfigureAwait(false);
-
-                    projects = projects.Where(project => excludedProjects.Contains(project) == false).ToHashSet();
-                }
-            }
+            await SolutionProjectExclusions.ApplyAsync(projects, _excludeProjectRegexes).ConfigureAwait(false);
 
             var projectList = new List<string>(projects);
             foreach (var project in projectList)
@@ -103,7 +91,7 @@ namespace CycloneDX.Services
         /// </summary>
         /// <param name="solutionFilePath"></param>
         /// <returns></returns>
-        public async Task<HashSet<DotnetDependency>> GetSolutionDotnetDependencys(string solutionFilePath, string baseIntermediateOutputPath, bool excludeTestProjects, string[] excludeProjectRegexes, string framework, string runtime)
+        public async Task<HashSet<DotnetDependency>> GetSolutionDotnetDependencys(string solutionFilePath, string baseIntermediateOutputPath, bool excludeTestProjects, string framework, string runtime)
         {
             if (!_fileSystem.File.Exists(solutionFilePath))
             {
@@ -117,7 +105,7 @@ namespace CycloneDX.Services
 
             var packages = new HashSet<DotnetDependency>();
 
-            var projectPaths = await GetSolutionProjectReferencesAsync(solutionFilePath, excludeProjectRegexes).ConfigureAwait(false);
+            var projectPaths = await GetSolutionProjectReferencesAsync(solutionFilePath).ConfigureAwait(false);
 
             if (projectPaths.Count == 0)
             {

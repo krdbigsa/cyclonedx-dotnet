@@ -37,15 +37,10 @@ namespace CycloneDX
             var json = new Option<bool>(new[] { "--json", "-j" }, "Produce a JSON BOM instead of XML");
             var excludeDev = new Option<bool>(new[] { "--exclude-dev", "-ed" }, "Exclude development dependencies from the BOM (see https://github.com/NuGet/Home/wiki/DevelopmentDependency-support-for-PackageReference)");
             var excludetestprojects = new Option<bool>(new[] { "--exclude-test-projects", "-t" }, "Exclude test projects from the BOM");
-            var excludeProjectRegexes = new Option<string[]>(new[] { "--exclude-project-regex", "-epr" }, "Exclude project from the BOM with regex. Can be provided multiple times. Will only be used with solution files.")
-            {
-                Arity = ArgumentArity.OneOrMore
-            };
             var baseUrl = new Option<string>(new[] { "--url", "-u" }, "Alternative NuGet repository URL to https://<yoururl>/nuget/<yourrepository>/v3/index.json");
             var baseUrlUS = new Option<string>(new[] { "--baseUrlUsername", "-us" }, "Alternative NuGet repository username");
             var baseUrlUSP = new Option<string>(new[] { "--baseUrlUserPassword", "-usp" }, "Alternative NuGet repository username password/apikey");
             var isPasswordClearText = new Option<bool>(new[] { "--isBaseUrlPasswordClearText", "-uspct" }, "Alternative NuGet repository password is cleartext");
-            var nugetConfigPath = new Option<string>(new[] { "--nuget-config-path", "-ncp" }, "Path to the NuGet.config with alternative configuration of NuGet repositories. If defined, alternative NuGet repository URL, username and password are ignored.");
             var scanProjectReferences = new Option<bool>(new[] { "--recursive", "-rs" }, "To be used with a single project file, it will recursively scan project references of the supplied project file");
             var noSerialNumber = new Option<bool>(new[] { "--no-serial-number", "-ns" }, "Optionally omit the serial number from the resulting BOM");
             var githubUsername = new Option<string>(new[] { "--github-username", "-gu" }, "Optionally provide a GitHub username for license resolution. If set you also need to provide a GitHub personal access token");
@@ -68,6 +63,7 @@ namespace CycloneDX
             var scanProjectDeprecated = new Option<bool>(new[] {"-r" }, "(Deprecated use -rs instead) To be used with a single project file, it will recursively scan project references of the supplied project file.");
             var outputDirectoryDeprecated = new Option<string>(new[] { "--out", }, description: "(Deprecated use -output instead) The directory to write the BOM");
 
+
             RootCommand rootCommand = new RootCommand
             {
                 SolutionOrProjectFile,
@@ -78,12 +74,10 @@ namespace CycloneDX
                 json,
                 excludeDev,
                 excludetestprojects,
-                excludeProjectRegexes,
                 baseUrl,
                 baseUrlUS,
                 baseUrlUSP,
                 isPasswordClearText,
-                nugetConfigPath,
                 scanProjectReferences,
                 noSerialNumber,
                 githubUsername,
@@ -106,6 +100,18 @@ namespace CycloneDX
                 disableGithubLicenses
             };
             rootCommand.Description = "A .NET Core global tool which creates CycloneDX Software Bill-of-Materials (SBOM) from .NET projects.";
+
+            var nugetConfigPath = new Option<string>(new[] { "--nuget-config-path", "-ncp" },
+                "Use the enabled sources from this NuGet.config for package metadata lookup instead of the alternative repository URL and credentials.");
+            rootCommand.AddOption(nugetConfigPath);
+
+            var excludeProjectRegexes = new Option<string[]>(new[] { "--exclude-project-regex", "-epr" },
+                "Exclude matching solution project paths before following project references. Can be provided multiple times.")
+            {
+                Arity = ArgumentArity.OneOrMore
+            };
+            rootCommand.AddOption(excludeProjectRegexes);
+
             rootCommand.SetHandler(async (context) =>
             {
                 RunOptions options = new RunOptions
@@ -118,12 +124,10 @@ namespace CycloneDX
                     json = context.ParseResult.GetValueForOption(json),
                     excludeDev = context.ParseResult.GetValueForOption(excludeDev) | context.ParseResult.GetValueForOption(excludeDevDeprecated),
                     excludeTestProjects = context.ParseResult.GetValueForOption(excludetestprojects),
-                    excludeProjectRegexes = context.ParseResult.GetValueForOption(excludeProjectRegexes),
                     baseUrl = context.ParseResult.GetValueForOption(baseUrl),
                     baseUrlUserName = context.ParseResult.GetValueForOption(baseUrlUS),
                     baseUrlUSP = context.ParseResult.GetValueForOption(baseUrlUSP),
                     isPasswordClearText = context.ParseResult.GetValueForOption(isPasswordClearText),
-                    nugetConfigPath = context.ParseResult.GetValueForOption(nugetConfigPath),
                     scanProjectReferences = context.ParseResult.GetValueForOption(scanProjectReferences) | context.ParseResult.GetValueForOption(scanProjectDeprecated),
                     noSerialNumber = context.ParseResult.GetValueForOption(noSerialNumber),
                     githubUsername = context.ParseResult.GetValueForOption(githubUsername),
@@ -140,6 +144,9 @@ namespace CycloneDX
                     setType = context.ParseResult.GetValueForOption(setType),
                     includeProjectReferences = context.ParseResult.GetValueForOption(includeProjectReferences)
                 };
+
+                options.nugetConfigPath = context.ParseResult.GetValueForOption(nugetConfigPath);
+                options.excludeProjectRegexes = context.ParseResult.GetValueForOption(excludeProjectRegexes);
 
                 Runner runner = new Runner();
                 var taskStatus = await runner.HandleCommandAsync(options);

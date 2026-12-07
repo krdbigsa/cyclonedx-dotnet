@@ -40,7 +40,7 @@ namespace CycloneDX.Services
     /// </summary>
     public class NugetV3Service : INugetService
     {
-        private readonly Dictionary<string, SourceRepository> _sourceRepositories;
+        private readonly NugetPackageSources _packageSources;
         private readonly SourceCacheContext _sourceCacheContext;
         private readonly CancellationToken _cancellationToken;
         private readonly ILogger _logger;
@@ -56,13 +56,24 @@ namespace CycloneDX.Services
         private const string _sha512Extension = ".nupkg.sha512";
 
         public NugetV3Service(
-            List<NugetInputModel> nugetInputs,
+            NugetInputModel nugetInput,
             IFileSystem fileSystem,
             List<string> packageCachePaths,
             IGithubService githubService,
             ILogger logger,
             bool disableHashComputation
-        )
+        ) : this(nugetInput, fileSystem, packageCachePaths, githubService, logger, disableHashComputation, null)
+        {
+        }
+
+        internal NugetV3Service(
+            NugetInputModel nugetInput,
+            IFileSystem fileSystem,
+            List<string> packageCachePaths,
+            IGithubService githubService,
+            ILogger logger,
+            bool disableHashComputation,
+            NugetPackageSources packageSources)
         {
             _fileSystem = fileSystem;
             _packageCachePaths = packageCachePaths;
@@ -70,12 +81,7 @@ namespace CycloneDX.Services
             _disableHashComputation = disableHashComputation;
             _logger = logger;
 
-            _sourceRepositories = new Dictionary<string, SourceRepository>();
-            foreach (var nugetInput in nugetInputs)
-            {
-                _sourceRepositories.Add(nugetInput.nugetFeedUrl, SetupNugetRepository(nugetInput));
-            }
-
+            _packageSources = packageSources ?? new NugetPackageSources(SetupNugetRepository(nugetInput));
             _sourceCacheContext = new SourceCacheContext();
             _cancellationToken = CancellationToken.None;
         }
@@ -105,7 +111,7 @@ namespace CycloneDX.Services
         /// Normalize the version string according to
         /// https://learn.microsoft.com/en-us/nuget/concepts/package-versioning#normalized-version-numbers
         /// </summary>
-        private static string NormalizeVersion(string version)
+        private string NormalizeVersion(string version)
         {
             var separator = Math.Max(version.IndexOf('-'), version.IndexOf('+'));
             var part1 = separator < 0 ? version : version.Substring(0, separator);
@@ -119,14 +125,20 @@ namespace CycloneDX.Services
             return version;
         }
 
-        private static SourceRepository SetupNugetRepository(NugetInputModel nugetInput)
+        private SourceRepository SetupNugetRepository(NugetInputModel nugetInput)
         {
-            return string.IsNullOrEmpty(nugetInput.nugetUsername) || string.IsNullOrEmpty(nugetInput.nugetPassword)
-                ? Repository.Factory.GetCoreV3(nugetInput.nugetFeedUrl)
-                : Repository.Factory.GetCoreV3(GetPackageSourceWithCredentials(nugetInput));
+            if (nugetInput == null || string.IsNullOrEmpty(nugetInput.nugetFeedUrl) ||
+                string.IsNullOrEmpty(nugetInput.nugetUsername) || string.IsNullOrEmpty(nugetInput.nugetPassword))
+            {
+                return Repository.Factory.GetCoreV3(nugetInput?.nugetFeedUrl ?? "https://api.nuget.org/v3/index.json");
+            }
+
+            var packageSource =
+                GetPackageSourceWithCredentials(nugetInput);
+            return Repository.Factory.GetCoreV3(packageSource);
         }
 
-        private static PackageSource GetPackageSourceWithCredentials(NugetInputModel nugetInput)
+        private PackageSource GetPackageSourceWithCredentials(NugetInputModel nugetInput)
         {
             var packageSource = new PackageSource(nugetInput.nugetFeedUrl)
             {
@@ -140,8 +152,11 @@ namespace CycloneDX.Services
 
         private static byte[] ComputeSha215Hash(Stream stream)
         {
-            using SHA512 sha = SHA512.Create();
-            return sha.ComputeHash(stream);
+            using (SHA512 sha = SHA512.Create())
+            {
+                stream.Position = 0;
+                return sha.ComputeHash(stream);
+            }
         }
 
         private Component SetupComponent(string name, string version, Component.ComponentScope? scope)
@@ -165,7 +180,7 @@ namespace CycloneDX.Services
 
             var component = SetupComponent(name, version, scope);
             var nuspecFilename = GetCachedNuspecFilename(name, version);
-            var nuspecModel = await GetNuspec(name, version, nuspecFilename, _sourceRepositories).ConfigureAwait(false);
+            var nuspecModel = await GetNuspec(name, version, nuspecFilename).ConfigureAwait(false);
             if (nuspecModel.hashBytes != null)
             {
                 var hex = BitConverter.ToString(nuspecModel.hashBytes).Replace("-", string.Empty);
@@ -299,7 +314,7 @@ namespace CycloneDX.Services
             return component;
         }
 
-        private async Task<NuspecModel> GetNuspec(string name, string version, string nuspecFilename, IDictionary<string, SourceRepository> sourceRepositories)
+        private async Task<NuspecModel> GetNuspec(string name, string version, string nuspecFilename)
         {
             var nuspecModel = new NuspecModel();
             if (nuspecFilename == null)
@@ -308,19 +323,8 @@ namespace CycloneDX.Services
                 {
                     var packageVersion = new NuGetVersion(version);
                     await using MemoryStream packageStream = new MemoryStream();
-                    foreach (var repository in sourceRepositories.Values)
-                    {
-                        // https://docs.microsoft.com/en-us/nuget/reference/nuget-client-sdk - Download a package
-                        var resource = await repository.GetResourceAsync<FindPackageByIdResource>();
-
-                        var isCopied = await resource.CopyNupkgToStreamAsync(name, packageVersion, packageStream, _sourceCacheContext,
-                            _logger, _cancellationToken);
-
-                        if (isCopied)
-                        {
-                            break;
-                        }
-                    }
+                    await _packageSources.CopyPackageAsync(name, packageVersion, packageStream, _sourceCacheContext,
+                        _logger, _cancellationToken).ConfigureAwait(false);
 
                     using PackageArchiveReader packageReader = new PackageArchiveReader(packageStream);
                     nuspecModel.nuspecReader = await packageReader.GetNuspecReaderAsync(_cancellationToken);

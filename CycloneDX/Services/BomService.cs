@@ -24,15 +24,19 @@ namespace CycloneDX.Services {
     /// </summary>
     public static class BomService
     {
-        public static string CreateDocument(Bom bom, bool json)
+        public static string CreateDocument(Bom bom, OutputFileFormat format)
         {
-            if (json)
+            switch (format)
             {
-                return Json.Serializer.Serialize(bom);
-            }
-            else
-            {
-                return Xml.Serializer.Serialize(bom);
+                case OutputFileFormat.Json:
+                    return Json.Serializer.Serialize(bom);
+
+                case OutputFileFormat.UnsafeJson:
+                    return Json.Serializer.Serialize(bom, unsafeRelaxedJsonEscaping: true);
+
+                case OutputFileFormat.Xml:
+                default:
+                    return Xml.Serializer.Serialize(bom);
             }
         }
     }

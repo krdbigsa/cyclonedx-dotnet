@@ -17,10 +17,12 @@
 
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using System.IO.Abstractions;
 using System.Linq;
+using System.Text.Json;
 using CycloneDX.Interfaces;
 using CycloneDX.Models;
 
@@ -51,36 +53,102 @@ namespace CycloneDX.Services
         /// <returns></returns>
         public async Task<HashSet<string>> GetSolutionProjectReferencesAsync(string solutionFilePath)
         {
-            var solutionFolder = _fileSystem.Path.GetDirectoryName(solutionFilePath);
-            var projects = new HashSet<string>();
-            using (var reader = _fileSystem.File.OpenText(solutionFilePath))
+            HashSet<string> projects;
+            if (solutionFilePath.ToLowerInvariant().EndsWith(".sln", StringComparison.OrdinalIgnoreCase))
             {
-                string line;
-
-                while ((line = await reader.ReadLineAsync().ConfigureAwait(false)) != null)
-                {
-                    if (!line.StartsWith("Project", StringComparison.OrdinalIgnoreCase))
-                    {
-                        continue;
-                    }
-                    var regex = new Regex("(.*) = \"(.*?)\", \"(.*?)\"");
-                    var match = regex.Match(line);
-                    if (match.Success)
-                    {
-                        var relativeProjectPath = match.Groups[3].Value.Replace('\\', _fileSystem.Path.DirectorySeparatorChar);
-                        var projectFile = _fileSystem.Path.GetFullPath(_fileSystem.Path.Combine(solutionFolder, relativeProjectPath));
-                        if (Utils.IsSupportedProjectType(projectFile)) projects.Add(projectFile);
-                    }
-                }
+                projects = await GetProjectsForSolution(solutionFilePath).ConfigureAwait(false);
+            }
+            else if (solutionFilePath.ToLowerInvariant().EndsWith(".slnf", StringComparison.OrdinalIgnoreCase))
+            {
+                projects = await GetProjectsForSolutionFilter(solutionFilePath).ConfigureAwait(false);
+            }
+            else
+            {
+                projects = await GetProjectsForSolutionX(solutionFilePath).ConfigureAwait(false);
             }
 
             await SolutionProjectExclusions.ApplyAsync(projects, _excludeProjectRegexes).ConfigureAwait(false);
 
-            var projectList = new List<string>(projects);
-            foreach (var project in projectList)
+            foreach (var project in projects.ToArray())
             {
                 var projectReferences = await _projectFileService.RecursivelyGetProjectReferencesAsync(project).ConfigureAwait(false);
                 projects.UnionWith(projectReferences.Select(dep => dep.Path));
+            }
+
+            return projects;
+        }
+
+        private async Task<HashSet<string>> GetProjectsForSolutionFilter(string mainFile)
+        {
+            await using var stream = _fileSystem.File.OpenRead(mainFile);
+            var solutionFilterFile = await JsonSerializer.DeserializeAsync<SolutionFilterFileModel>(stream).ConfigureAwait(false);
+            Console.WriteLine(string.Join(Environment.NewLine, solutionFilterFile.Solution.Projects));
+
+            // Location of the solution filter file.
+            var solutionFilterFolder = _fileSystem.Path.GetDirectoryName(mainFile);
+            // Location of the solution file referenced in the solution filter file relative to it.
+            var relativeSolutionFolder = _fileSystem.Path.GetDirectoryName(solutionFilterFile.Solution.Path);
+            // Project paths in solution filter files are relative to the solution file, not to the solution filter file.
+            // Therefore, we need to combine the solution filter file location with the relative solution file location.
+            var solutionFolder = _fileSystem.Path.Combine(solutionFilterFolder, relativeSolutionFolder);
+            var projects = new HashSet<string>();
+            foreach (string relativeProjectPath in solutionFilterFile.Solution.Projects)
+            {
+                var projectFile = _fileSystem.Path.GetFullPath(_fileSystem.Path.Combine(solutionFolder, relativeProjectPath));
+                if (Utils.IsSupportedProjectType(projectFile)) projects.Add(projectFile);
+            }
+
+            return projects;
+        }
+
+        private async Task<HashSet<string>> GetProjectsForSolution(string mainFile)
+        {
+            var solutionFolder = _fileSystem.Path.GetDirectoryName(mainFile);
+            var projects = new HashSet<string>();
+            using var reader = _fileSystem.File.OpenText(mainFile);
+            string line;
+
+            while ((line = await reader.ReadLineAsync().ConfigureAwait(false)) != null)
+            {
+                if (!line.StartsWith("Project", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+                var regex = new Regex("(.*) = \"(.*?)\", \"(.*?)\"");
+                var match = regex.Match(line);
+                if (match.Success)
+                {
+                    var relativeProjectPath = match.Groups[3].Value.Replace('\\', _fileSystem.Path.DirectorySeparatorChar);
+                    var projectFile = _fileSystem.Path.GetFullPath(_fileSystem.Path.Combine(solutionFolder, relativeProjectPath));
+                    if (Utils.IsSupportedProjectType(projectFile)) projects.Add(projectFile);
+                }
+            }
+
+            return projects;
+        }
+
+        private async Task<HashSet<string>> GetProjectsForSolutionX(string mainFile)
+        {
+            using var reader = _fileSystem.File.OpenText(mainFile);
+            var solutionFolder = _fileSystem.Path.GetDirectoryName(mainFile);
+
+            var projects = new HashSet<string>();
+
+            while (await reader.ReadLineAsync().ConfigureAwait(false) is { } line)
+            {
+                if (!line.Trim().StartsWith("<Project", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                var regex = new Regex("Path=\"([^\"\"]+)\"");
+                var match = regex.Match(line);
+                if (match.Success)
+                {
+                    var relativeProjectPath = match.Groups[1].Value.Replace('\\', _fileSystem.Path.DirectorySeparatorChar);
+                    var projectFile = _fileSystem.Path.GetFullPath(_fileSystem.Path.Combine(solutionFolder, relativeProjectPath));
+                    if (Utils.IsSupportedProjectType(projectFile)) projects.Add(projectFile);
+                }
             }
 
             return projects;
@@ -92,6 +160,11 @@ namespace CycloneDX.Services
         /// <param name="solutionFilePath"></param>
         /// <returns></returns>
         public async Task<HashSet<DotnetDependency>> GetSolutionDotnetDependencys(string solutionFilePath, string baseIntermediateOutputPath, bool excludeTestProjects, string framework, string runtime)
+        {
+            return await GetSolutionDotnetDependencys(solutionFilePath, baseIntermediateOutputPath, excludeTestProjects, framework, runtime, null).ConfigureAwait(false);
+        }
+
+        public async Task<HashSet<DotnetDependency>> GetSolutionDotnetDependencys(string solutionFilePath, string baseIntermediateOutputPath, bool excludeTestProjects, string framework, string runtime, string configuration)
         {
             if (!_fileSystem.File.Exists(solutionFilePath))
             {
@@ -116,25 +189,15 @@ namespace CycloneDX.Services
                 Console.WriteLine($"  {projectPaths.Count} project(s) found");
             }
 
-            // Process first all productive projects, then test projects (scope order)
-            var projectQuery = from p in projectPaths orderby _projectFileService.IsTestProject(p) select p;
-            var directReferencePackages = new HashSet<DotnetDependency>();
-            foreach (var projectFilePath in projectQuery)
+            foreach (var projectFilePath in projectPaths)
             {
                 Console.WriteLine();
-                var projectPackages = await _projectFileService.GetProjectDotnetDependencysAsync(projectFilePath, baseIntermediateOutputPath, excludeTestProjects, framework, runtime).ConfigureAwait(false);
-                directReferencePackages.UnionWith(projectPackages.Where(p => p.IsDirectReference));
-                packages.UnionWith(projectPackages);
-            }
-
-            // Ensure packages which were discovered later are reflected as direct references in the final list.
-            foreach (var directPackage in directReferencePackages)
-            {
-                packages.TryGetValue(directPackage, out var package);
-                package.IsDirectReference = true;
+                var projectPackages = await _projectFileService.GetProjectDotnetDependencysAsync(projectFilePath, baseIntermediateOutputPath, excludeTestProjects, framework, runtime, configuration).ConfigureAwait(false);
+                DotnetDependency.MergeInto(packages, projectPackages);
             }
 
             return packages;
         }
+
     }
 }

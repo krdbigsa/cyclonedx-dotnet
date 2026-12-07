@@ -184,15 +184,21 @@ namespace CycloneDX.Services
         /// <returns></returns>
         private async Task<GithubLicenseRoot> GetGithubLicenseAsync(string repositoryId, string refSpec)
         {
+            // Encode each path segment of the repositoryId separately so that metacharacters
+            // such as '?', '#', '%', or '@' that may have been captured from an untrusted URL
+            // cannot inject query strings or path traversal sequences into the API URL.
+            var encodedRepositoryId = string.Join("/",
+                Array.ConvertAll(repositoryId.Split('/'), Uri.EscapeDataString));
+
             string githubLicenseUrl;
             if (string.IsNullOrWhiteSpace(refSpec))
             {
-                githubLicenseUrl = $"{_baseUrl}repos/{repositoryId}/license";
+                githubLicenseUrl = $"{_baseUrl}repos/{encodedRepositoryId}/license";
                 Console.WriteLine($"Retrieving GitHub license for repository {repositoryId} - URL: {githubLicenseUrl}");
             }
             else
             {
-                githubLicenseUrl = $"{_baseUrl}repos/{repositoryId}/license?ref={refSpec}";
+                githubLicenseUrl = $"{_baseUrl}repos/{encodedRepositoryId}/license?ref={Uri.EscapeDataString(refSpec)}";
                 Console.WriteLine($"Retrieving GitHub license for repository {repositoryId} and ref {refSpec} - URL: {githubLicenseUrl}");
             }
 
@@ -201,10 +207,11 @@ namespace CycloneDX.Services
             // Send HTTP request and handle its response
             var githubResponse = await _httpClient.SendAsync(githubLicenseRequestMessage).ConfigureAwait(false);
             
-            if (githubResponse.StatusCode == System.Net.HttpStatusCode.MovedPermanently && githubResponse.Headers.Location != null) 
+            if (githubResponse.StatusCode == System.Net.HttpStatusCode.MovedPermanently && githubResponse.Headers.Location != null)
             {
-                // Authorization header won't be sent in redirect requests
-                githubLicenseRequestMessage = ConfigureGithubRequestMessage(githubResponse.Headers.Location.ToString());
+                var redirectUri = githubResponse.Headers.Location;
+                ValidateRedirectIsToGithub(redirectUri);
+                githubLicenseRequestMessage = ConfigureGithubRequestMessage(redirectUri.ToString());
                 githubResponse = await _httpClient.SendAsync(githubLicenseRequestMessage).ConfigureAwait(false);
             }
             if (githubResponse.IsSuccessStatusCode)
@@ -243,5 +250,29 @@ namespace CycloneDX.Services
 
             return githubRequestMessage;
 	    }
+
+        /// <summary>
+        /// Validates that a redirect URI still points to GitHub: it must use HTTPS and point to a
+        /// GitHub-owned host so that the Authorization header is never forwarded elsewhere.
+        /// </summary>
+        private static void ValidateRedirectIsToGithub(Uri redirectUri)
+        {
+            if (!string.Equals(redirectUri.Scheme, "https", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new GitHubLicenseResolutionException(
+                    $"Redirect to non-HTTPS URL rejected: {redirectUri}");
+            }
+
+            var isGitHubHost =
+                redirectUri.Host.Equals("api.github.com", StringComparison.OrdinalIgnoreCase) ||
+                redirectUri.Host.EndsWith(".github.com", StringComparison.OrdinalIgnoreCase) ||
+                redirectUri.Host.EndsWith(".githubusercontent.com", StringComparison.OrdinalIgnoreCase);
+
+            if (!isGitHubHost)
+            {
+                throw new GitHubLicenseResolutionException(
+                    $"Redirect to non-GitHub URL rejected: {redirectUri}");
+            }
+        }
     }
 }

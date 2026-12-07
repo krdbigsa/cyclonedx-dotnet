@@ -18,7 +18,7 @@ namespace CycloneDX.Services
             var configuredSources = string.IsNullOrEmpty(option.nugetConfigPath)
                 ? null
                 : NugetPackageSources.FromConfig(fileSystem.Path.GetFullPath(option.nugetConfigPath));
-            return new NugetV3Service(nugetInput, fileSystem, packageCachePaths, githubService, nugetLogger, option.disableHashComputation, configuredSources);
+            return new NugetV3Service(nugetInput, fileSystem, packageCachePaths, githubService, nugetLogger, option.disableHashComputation, configuredSources, option.includeLicenseText);
         }
     }
 }

@@ -18,6 +18,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.IO.Abstractions;
 using System.IO.Abstractions.TestingHelpers;
 using System.Threading.Tasks;
 using CycloneDX.Interfaces;
@@ -28,15 +29,157 @@ using XFS = System.IO.Abstractions.TestingHelpers.MockUnixSupport;
 
 namespace CycloneDX.Tests
 {
-    public class ProgramTests
+    public class ResolveCredentialTests
     {
         [Fact]
-        public async Task CallingCycloneDX_WithoutSolutionFile_ReturnsInvalidOptions()
+        public void WarnIfCredentialPassedAsCLIArg_WritesToStderr_WhenValueProvided()
         {
-            var exitCode = await Program.Main(new string[] { }).ConfigureAwait(true);
-
-            Assert.Equal((int)ExitCode.InvalidOptions, exitCode);
+            var originalErr = Console.Error;
+            using var sw = new StringWriter();
+            Console.SetError(sw);
+            try
+            {
+                Program.WarnIfCredentialPassedAsCLIArg("secret", "--some-flag", "SOME_ENV_VAR");
+                Assert.Contains("WARNING", sw.ToString());
+                Assert.Contains("--some-flag", sw.ToString());
+                Assert.Contains("SOME_ENV_VAR", sw.ToString());
+            }
+            finally
+            {
+                Console.SetError(originalErr);
+            }
         }
+
+        [Fact]
+        public void WarnIfCredentialPassedAsCLIArg_WritesNothing_WhenValueIsNull()
+        {
+            var originalErr = Console.Error;
+            using var sw = new StringWriter();
+            Console.SetError(sw);
+            try
+            {
+                Program.WarnIfCredentialPassedAsCLIArg(null, "--some-flag", "SOME_ENV_VAR");
+                Assert.Empty(sw.ToString());
+            }
+            finally
+            {
+                Console.SetError(originalErr);
+            }
+        }
+
+        [Fact]
+        public void WarnIfCredentialPassedAsCLIArg_WritesNothing_WhenValueIsEmpty()
+        {
+            var originalErr = Console.Error;
+            using var sw = new StringWriter();
+            Console.SetError(sw);
+            try
+            {
+                Program.WarnIfCredentialPassedAsCLIArg(string.Empty, "--some-flag", "SOME_ENV_VAR");
+                Assert.Empty(sw.ToString());
+            }
+            finally
+            {
+                Console.SetError(originalErr);
+            }
+        }
+
+        [Fact]
+        public void ResolveCredential_ReturnsCliValue_WhenProvided()
+        {
+            var result = Program.ResolveCredential("cli-value", "SOME_ENV_VAR");
+            Assert.Equal("cli-value", result);
+        }
+
+        [Fact]
+        public void ResolveCredential_ReturnsEnvVar_WhenCliValueIsNull()
+        {
+            Environment.SetEnvironmentVariable("CYCLONEDX_TEST_CRED_1", "env-value");
+            try
+            {
+                var result = Program.ResolveCredential(null, "CYCLONEDX_TEST_CRED_1");
+                Assert.Equal("env-value", result);
+            }
+            finally
+            {
+                Environment.SetEnvironmentVariable("CYCLONEDX_TEST_CRED_1", null);
+            }
+        }
+
+        [Fact]
+        public void ResolveCredential_ReturnsEnvVar_WhenCliValueIsEmpty()
+        {
+            Environment.SetEnvironmentVariable("CYCLONEDX_TEST_CRED_2", "env-value");
+            try
+            {
+                var result = Program.ResolveCredential(string.Empty, "CYCLONEDX_TEST_CRED_2");
+                Assert.Equal("env-value", result);
+            }
+            finally
+            {
+                Environment.SetEnvironmentVariable("CYCLONEDX_TEST_CRED_2", null);
+            }
+        }
+
+        [Fact]
+        public void ResolveCredential_PrefersCliValue_OverEnvVar()
+        {
+            Environment.SetEnvironmentVariable("CYCLONEDX_TEST_CRED_3", "env-value");
+            try
+            {
+                var result = Program.ResolveCredential("cli-value", "CYCLONEDX_TEST_CRED_3");
+                Assert.Equal("cli-value", result);
+            }
+            finally
+            {
+                Environment.SetEnvironmentVariable("CYCLONEDX_TEST_CRED_3", null);
+            }
+        }
+
+        [Fact]
+        public void ResolveCredential_ReturnsNull_WhenNeitherCliNorEnvVarSet()
+        {
+            Environment.SetEnvironmentVariable("CYCLONEDX_TEST_CRED_4", null);
+            var result = Program.ResolveCredential(null, "CYCLONEDX_TEST_CRED_4");
+            Assert.Null(result);
+        }
+
+        [Fact]
+        public void ResolveCredential_FallsBackToSecondEnvVar_WhenFirstIsAbsent()
+        {
+            Environment.SetEnvironmentVariable("CYCLONEDX_TEST_CRED_5A", null);
+            Environment.SetEnvironmentVariable("CYCLONEDX_TEST_CRED_5B", "fallback-value");
+            try
+            {
+                var result = Program.ResolveCredential(null, "CYCLONEDX_TEST_CRED_5A", "CYCLONEDX_TEST_CRED_5B");
+                Assert.Equal("fallback-value", result);
+            }
+            finally
+            {
+                Environment.SetEnvironmentVariable("CYCLONEDX_TEST_CRED_5B", null);
+            }
+        }
+
+        [Fact]
+        public void ResolveCredential_PrefersFirstEnvVar_OverSecond()
+        {
+            Environment.SetEnvironmentVariable("CYCLONEDX_TEST_CRED_6A", "primary-value");
+            Environment.SetEnvironmentVariable("CYCLONEDX_TEST_CRED_6B", "secondary-value");
+            try
+            {
+                var result = Program.ResolveCredential(null, "CYCLONEDX_TEST_CRED_6A", "CYCLONEDX_TEST_CRED_6B");
+                Assert.Equal("primary-value", result);
+            }
+            finally
+            {
+                Environment.SetEnvironmentVariable("CYCLONEDX_TEST_CRED_6A", null);
+                Environment.SetEnvironmentVariable("CYCLONEDX_TEST_CRED_6B", null);
+            }
+        }
+    }
+
+    public class ProgramTests
+    {
 
         [Fact]
         public async Task CallingCycloneDX_CreatesOutputDirectory()
@@ -47,7 +190,7 @@ namespace CycloneDX.Tests
                 });
             var mockSolutionFileService = new Mock<ISolutionFileService>();
             mockSolutionFileService
-                .Setup(s => s.GetSolutionDotnetDependencys(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<bool>(), It.IsAny<string>(), It.IsAny<string>()))
+                .Setup(s => s.GetSolutionDotnetDependencys(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<bool>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>()))
                 .ReturnsAsync(new HashSet<DotnetDependency>());
 
             Runner runner = new Runner(fileSystem: mockFileSystem, null, null, null, null, null, solutionFileService: mockSolutionFileService.Object, null);
@@ -72,7 +215,7 @@ namespace CycloneDX.Tests
                 });
             var mockSolutionFileService = new Mock<ISolutionFileService>();
             mockSolutionFileService
-                .Setup(s => s.GetSolutionDotnetDependencys(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<bool>(), It.IsAny<string>(), It.IsAny<string>()))
+                .Setup(s => s.GetSolutionDotnetDependencys(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<bool>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>()))
                 .ReturnsAsync(new HashSet<DotnetDependency>());
 
             Runner runner = new Runner(fileSystem: mockFileSystem, null, null, null, null, null, solutionFileService: mockSolutionFileService.Object, null);            
@@ -95,12 +238,36 @@ namespace CycloneDX.Tests
         {
             var bom = new Bom();
             string resourcePath = Path.Join(AppContext.BaseDirectory, "Resources", "metadata");
-            bom = Runner.ReadMetaDataFromFile(bom, Path.Join(resourcePath, "cycloneDX-metadata-template.xml"));
+            bom = Runner.ReadMetaDataFromFile(bom, Path.Join(resourcePath, "cycloneDX-metadata-template.xml"), new FileSystem());
             Assert.NotNull(bom.Metadata);
             Assert.Matches("CycloneDX", bom.Metadata.Component.Name);
             Assert.NotEmpty(bom.Metadata.Tools.Tools);
             Assert.Matches("CycloneDX", bom.Metadata.Tools.Tools[0].Vendor);
             Assert.Matches("1.2.0", bom.Metadata.Tools.Tools[0].Version);
+        }
+
+        [Fact]
+        public void AddMetadataTool_AddsToolAsComponent()
+        {
+            var bom = new Bom();
+            Runner.AddMetadataTool(bom);
+            Assert.NotNull(bom.Metadata.Tools.Components);
+            Assert.Single(bom.Metadata.Tools.Components);
+            var component = bom.Metadata.Tools.Components[0];
+            Assert.Equal(Component.Classification.Application, component.Type);
+            Assert.Equal("CycloneDX module for .NET", component.Name);
+            Assert.Single(component.Authors);
+            Assert.Equal("CycloneDX", component.Authors[0].Name);
+            Assert.NotNull(component.Version);
+        }
+
+        [Fact]
+        public void AddMetadataTool_CalledTwice_UpdatesVersionNotDuplicates()
+        {
+            var bom = new Bom();
+            Runner.AddMetadataTool(bom);
+            Runner.AddMetadataTool(bom);
+            Assert.Single(bom.Metadata.Tools.Components);
         }
 
         [Theory]
@@ -113,7 +280,7 @@ namespace CycloneDX.Tests
             var mockFileSystem = new MockFileSystem(new Dictionary<string, MockFileData>());
             var mockSolutionFileService = new Mock<ISolutionFileService>();
             mockSolutionFileService
-                .Setup(s => s.GetSolutionDotnetDependencys(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<bool>(), It.IsAny<string>(), It.IsAny<string>()))
+                .Setup(s => s.GetSolutionDotnetDependencys(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<bool>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>()))
                 .ReturnsAsync(new HashSet<DotnetDependency>());
 
             Runner runner = new Runner(fileSystem: mockFileSystem, null, null, null, null, null, solutionFileService: mockSolutionFileService.Object, null);

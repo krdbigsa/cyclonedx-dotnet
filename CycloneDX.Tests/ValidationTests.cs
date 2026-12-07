@@ -38,7 +38,7 @@ namespace CycloneDX.Tests
 
             var mockProjectFileService = new Mock<IProjectFileService>();
             mockProjectFileService.Setup(mock =>
-                mock.GetProjectDotnetDependencysAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<bool>(), It.IsAny<string>(), It.IsAny<string>())
+                mock.GetProjectDotnetDependencysAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<bool>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>())
             ).ReturnsAsync(packages);
 
             Runner runner = new Runner(fileSystem: mockFileSystem, null, null, null, null, projectFileService: mockProjectFileService.Object, solutionFileService: null, null);
@@ -48,7 +48,7 @@ namespace CycloneDX.Tests
             {
                 SolutionOrProjectFile = XFS.Path(@"c:\ProjectPath\Project.csproj"),
                 outputDirectory = XFS.Path(@"c:\NewDirectory"),
-                json = fileFormat == "json",
+                outputFormat = fileFormat == "json" ? OutputFileFormat.Json : OutputFileFormat.Xml,
                 enableGithubLicenses = !disableGitHubLicenses,
             };
 
@@ -69,11 +69,11 @@ namespace CycloneDX.Tests
             ValidationResult validationResult;
             if (fileFormat == "json")
             {
-                validationResult = await Json.Validator.ValidateAsync(mockBomFileStream, SpecificationVersion.v1_5).ConfigureAwait(true);
+                validationResult = await Json.Validator.ValidateAsync(mockBomFileStream, SpecificationVersion.v1_7).ConfigureAwait(true);
             }
             else
             {
-                validationResult = Xml.Validator.Validate(mockBomFileStream, SpecificationVersion.v1_5);
+                validationResult = Xml.Validator.Validate(mockBomFileStream, SpecificationVersion.v1_7);
             }
 
             Assert.True(validationResult.Valid);

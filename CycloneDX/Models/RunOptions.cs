@@ -29,7 +29,6 @@ namespace CycloneDX.Models
         public string framework { get; set; }
         public string outputDirectory { get; set; }
         public string outputFilename { get; set; }
-        public bool json { get; set; }
         public bool excludeDev { get; set; }
         public bool excludeTestProjects { get; set; }
         public bool includeProjectReferences { get; set; }
@@ -41,17 +40,22 @@ namespace CycloneDX.Models
         public bool noSerialNumber { get; set; }
         public string githubUsername { get; set; }
         public string githubT { get; set; }
-        public string githubBT { get; set; }        
+        public string githubBT { get; set; }
         public bool enableGithubLicenses { get; set; }
         public bool disablePackageRestore { get; set; }
         public bool disableHashComputation { get; set; }
+        public bool includeLicenseText { get; set; }
         public int dotnetCommandTimeout { get; set; } = 30000;
         public string baseIntermediateOutputPath { get; set; }
         public string importMetadataPath { get; set; }
         public string setName { get; set; }
         public string setVersion { get; set; }
-        public Component.Classification setType { get; set; } = Component.Classification.Application;
-
+        public Component.Classification setType { get; set; } = Component.Classification.Null;
+        public bool setNugetPurl { get; set; }
+        public string configuration { get; set; }
+        public string DependencyExcludeFilter { get; set; }
+        public OutputFileFormat outputFormat { get; set; }
+        public SpecificationVersion? specVersion { get; set; }
 
     }
 }

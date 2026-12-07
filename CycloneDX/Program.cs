@@ -17,7 +17,9 @@
 
 using System;
 using System.CommandLine;
+using System.CommandLine.Parsing;
 using System.IO;
+using System.Linq;
 using System.Threading.Tasks;
 using CycloneDX.Models;
 
@@ -25,53 +27,86 @@ namespace CycloneDX
 {
     public static class Program
     {
-        public static Task<int> Main(string[] args)
+        /// <summary>
+        /// Writes a deprecation warning to stderr when a credential was supplied as a
+        /// CLI argument, nudging the caller to use the environment variable instead.
+        /// </summary>
+        internal static void WarnIfCredentialPassedAsCLIArg(string cliValue, string flagName, string envVarName)
         {
+            if (!string.IsNullOrEmpty(cliValue))
+            {
+                Console.Error.WriteLine(
+                    $"WARNING: Passing credentials via the '{flagName}' argument is discouraged as it " +
+                    $"may expose secrets in process listings and shell history. " +
+                    $"Consider using the '{envVarName}' environment variable instead.");
+            }
+        }
 
+        /// <summary>
+        /// Returns the credential value, preferring the CLI argument when provided,
+        /// then falling back through each environment variable name in order.
+        /// </summary>
+        internal static string ResolveCredential(string cliValue, params string[] envVarNames)
+        {
+            if (!string.IsNullOrEmpty(cliValue))
+                return cliValue;
+            foreach (var name in envVarNames)
+            {
+                var value = Environment.GetEnvironmentVariable(name);
+                if (!string.IsNullOrEmpty(value))
+                    return value;
+            }
+            return null;
+        }
 
-            var SolutionOrProjectFile = new Argument<string>("path", description: "The path to a .sln, .csproj, .fsproj, .vbproj, or packages.config file or the path to a directory which will be recursively analyzed for packages.config files.");
-            var framework = new Option<string>(new[] { "--framework", "-tfm" }, "The target framework to use. If not defined, all will be aggregated.");
-            var runtime = new Option<string>(new[] { "--runtime", "-rt" }, "The runtime to use. If not defined, all will be aggregated.");
-            var outputDirectory = new Option<string>(new[] { "--output", "-o" }, description: "The directory to write the BOM");
-            var outputFilename = new Option<string>(new[] { "--filename", "-fn" }, "Optionally provide a filename for the BOM (default: bom.xml or bom.json)");
-            var json = new Option<bool>(new[] { "--json", "-j" }, "Produce a JSON BOM instead of XML");
-            var excludeDev = new Option<bool>(new[] { "--exclude-dev", "-ed" }, "Exclude development dependencies from the BOM (see https://github.com/NuGet/Home/wiki/DevelopmentDependency-support-for-PackageReference)");
-            var excludetestprojects = new Option<bool>(new[] { "--exclude-test-projects", "-t" }, "Exclude test projects from the BOM");
-            var baseUrl = new Option<string>(new[] { "--url", "-u" }, "Alternative NuGet repository URL to https://<yoururl>/nuget/<yourrepository>/v3/index.json");
-            var baseUrlUS = new Option<string>(new[] { "--baseUrlUsername", "-us" }, "Alternative NuGet repository username");
-            var baseUrlUSP = new Option<string>(new[] { "--baseUrlUserPassword", "-usp" }, "Alternative NuGet repository username password/apikey");
-            var isPasswordClearText = new Option<bool>(new[] { "--isBaseUrlPasswordClearText", "-uspct" }, "Alternative NuGet repository password is cleartext");
-            var scanProjectReferences = new Option<bool>(new[] { "--recursive", "-rs" }, "To be used with a single project file, it will recursively scan project references of the supplied project file");
-            var noSerialNumber = new Option<bool>(new[] { "--no-serial-number", "-ns" }, "Optionally omit the serial number from the resulting BOM");
-            var githubUsername = new Option<string>(new[] { "--github-username", "-gu" }, "Optionally provide a GitHub username for license resolution. If set you also need to provide a GitHub personal access token");
-            var githubT = new Option<string>(new[] { "--github-token", "-gt" }, "Optionally provide a GitHub personal access token for license resolution. If set you also need to provide a GitHub username");
-            var githubBT = new Option<string>(new[] { "--github-bearer-token", "-gbt" }, "Optionally provide a GitHub bearer token for license resolution. This is useful in GitHub actions");
-            var enableGithubLicenses = new Option<bool>(new[] { "--enable-github-licenses", "-egl" }, "Enables GitHub license resolution");
-            var disablePackageRestore = new Option<bool>(new[] { "--disable-package-restore", "-dpr" }, "Optionally disable package restore");
-            var disableHashComputation = new Option<bool>(new[] { "--disable-hash-computation", "-dhc" }, "Optionally disable hash computation for packages");
-            var dotnetCommandTimeout = new Option<int>(new[] { "--dotnet-command-timeout", "-dct" }, description: "dotnet command timeout in milliseconds (primarily used for long dotnet restore operations)", getDefaultValue: () => 300000);
-            var baseIntermediateOutputPath = new Option<string>(new[] { "--base-intermediate-output-path", "-biop" }, "Optionally provide a folder for customized build environment. Required if folder 'obj' is relocated.");
-            var importMetadataPath = new Option<string>(new[] { "--import-metadata-path", "-imp" }, "Optionally provide a metadata template which has project specific details.");
-            var setName = new Option<string>(new[] { "--set-name", "-sn" }, "Override the autogenerated BOM metadata component name.");
-            var setVersion = new Option<string>(new[] { "--set-version", "-sv" }, "Override the default BOM metadata component version (defaults to 0.0.0).");
-            var includeProjectReferences = new Option<bool>(new[] { "--include-project-references", "-ipr" }, "Include project references as components (can only be used with project files).");
-            var setType = new Option<Component.Classification>(new[] { "--set-type", "-st" }, getDefaultValue: () => Component.Classification.Application, "Override the default BOM metadata component type (defaults to application).");
-            //Deprecated args
-            var disableGithubLicenses = new Option<bool>(new[] { "--disable-github-licenses", "-dgl" }, "(Deprecated, this is the default setting now");
-            var outputFilenameDeprecated = new Option<string>(new[] { "-f" }, "(Deprecated use -fn instead) Optionally provide a filename for the BOM (default: bom.xml or bom.json).");
-            var excludeDevDeprecated = new Option<bool>(new[] {"-d" }, "(Deprecated use -ed instead) Exclude development dependencies from the BOM.");
-            var scanProjectDeprecated = new Option<bool>(new[] {"-r" }, "(Deprecated use -rs instead) To be used with a single project file, it will recursively scan project references of the supplied project file.");
-            var outputDirectoryDeprecated = new Option<string>(new[] { "--out", }, description: "(Deprecated use -output instead) The directory to write the BOM");
+        public static async Task<int> Main(string[] args)
+        {
+            var SolutionOrProjectFile = new Argument<string>("path") { Description = "The path to a .sln, .slnf, .slnx, .csproj, .fsproj, .vbproj, .xsproj, or packages.config file or the path to a directory which will be recursively analyzed for packages.config files.", Arity = ArgumentArity.ZeroOrOne };
+            var framework = new Option<string>("--framework", "-tfm") { Description = "The target framework to use. If not defined, all will be aggregated." };
 
+            var runtime = new Option<string>("--runtime", "-rt") { Description = "The runtime to use. If not defined, all will be aggregated." };
+            var outputDirectory = new Option<string>("--output", "-o") { Description = "The directory to write the BOM" };
+            var outputFilename = new Option<string>("--filename", "-fn") { Description = "Optionally provide a filename for the BOM (default: bom.xml or bom.json)" };
+            var excludeDev = new Option<bool>("--exclude-dev", "-ed") { Description = "(Deprecated, still filters) Omit development and test-only dependencies, retaining dependencies shared with production runtime use." };
+            var excludetestprojects = new Option<bool>("--exclude-test-projects", "-t") { Description = "Exclude test projects from the BOM" };
+            var baseUrl = new Option<string>("--url", "-u") { Description = "Alternative NuGet repository URL to https://<yoururl>/nuget/<yourrepository>/v3/index.json" };
+            var baseUrlUS = new Option<string>("--baseUrlUsername", "-us") { Description = "Alternative NuGet repository username. Falls back to the CYCLONEDX_NUGET_USERNAME environment variable." };
+            var baseUrlUSP = new Option<string>("--baseUrlUserPassword", "-usp") { Description = "Alternative NuGet repository username password/apikey. Falls back to the CYCLONEDX_NUGET_PASSWORD environment variable." };
+            var isPasswordClearText = new Option<bool>("--isBaseUrlPasswordClearText", "-uspct") { Description = "Alternative NuGet repository password is cleartext" };
+            var scanProjectReferences = new Option<bool>("--recursive", "-rs") { Description = "To be used with a single project file, it will recursively scan project references of the supplied project file" };
+            var noSerialNumber = new Option<bool>("--no-serial-number", "-ns") { Description = "Optionally omit the serial number from the resulting BOM" };
+            var githubUsername = new Option<string>("--github-username", "-gu") { Description = "Optionally provide a GitHub username for license resolution. If set you also need to provide a GitHub personal access token. Falls back to the CYCLONEDX_GITHUB_USERNAME environment variable." };
+            var githubT = new Option<string>("--github-token", "-gt") { Description = "Optionally provide a GitHub personal access token for license resolution. If set you also need to provide a GitHub username. Falls back to the CYCLONEDX_GITHUB_TOKEN environment variable." };
+            var githubBT = new Option<string>("--github-bearer-token", "-gbt") { Description = "Optionally provide a GitHub bearer token for license resolution. This is useful in GitHub actions. Falls back to the CYCLONEDX_GITHUB_BEARER_TOKEN or GITHUB_TOKEN environment variables." };
+            var enableGithubLicenses = new Option<bool>("--enable-github-licenses", "-egl") { Description = "Enables GitHub license resolution" };
+            var disablePackageRestore = new Option<bool>("--disable-package-restore", "-dpr") { Description = "Optionally disable package restore" };
+            var disableHashComputation = new Option<bool>("--disable-hash-computation", "-dhc") { Description = "Optionally disable hash computation for packages" };
+            var includeLicenseText = new Option<bool>("--include-license-text", "-ilt") { Description = "Embed license file contents as base64-encoded text in the BOM for packages that declare a license file in their package (via <license type=\"file\"> in the nuspec)" };
+            var dotnetCommandTimeout = new Option<int>("--dotnet-command-timeout", "-dct") { Description = "dotnet command timeout in milliseconds (primarily used for long dotnet restore operations)", DefaultValueFactory = _ => 300000 };
+            var baseIntermediateOutputPath = new Option<string>("--base-intermediate-output-path", "-biop") { Description = "Optionally provide a folder for customized build environment. Required if folder 'obj' is relocated." };
+            var importMetadataPath = new Option<string>("--import-metadata-path", "-imp") { Description = "Optionally provide a metadata template which has project specific details." };
+            var setName = new Option<string>("--set-name", "-sn") { Description = "Override the autogenerated BOM metadata component name." };
+            var setVersion = new Option<string>("--set-version", "-sv") { Description = "Override the default BOM metadata component version (defaults to 0.0.0)." };
+            var includeProjectReferences = new Option<bool>("--include-project-references", "-ipr") { Description = "Include project references as components (can only be used with project files)." };
+            var setType = new Option<Component.Classification>("--set-type", "-st") { Description = "Override the default BOM metadata component type (defaults to application).", DefaultValueFactory = _ => Component.Classification.Application };
+            var setNugetPurl = new Option<bool>("--set-nuget-purl", null) { Description = "Generate missing NuGet PURLs for the metadata component and included project references. Preserve existing PURLs and bom refs, except missing or default project bom refs use the PURL (requires --include-project-references)." };
+            var excludeFilter = new Option<string>("--exclude-filter", "-ef") { Description = "A comma separated list of dependencies to exclude in form 'name1@version1,name2@version2' or 'name1,name2' (to exclude all versions). Transitive dependencies will also be removed." };
+            var outputFormat = new Option<OutputFileFormat>("--output-format", "-F") { Description = "Select the BOM output format: auto (default), xml, json, or unsafeJson (relaxed escaping)." };
+            var specVersion = new Option<string>("--spec-version", "-spv") { Description = $"Which version of CycloneDX spec to use. [default: {SpecificationVersionHelpers.VersionString(SpecificationVersionHelpers.CurrentVersion)}]" };
+            var configuration = new Option<string>("--configuration", "-c") { Description = "The MSBuild configuration to use when restoring packages (e.g. Debug, Release). When set, the configuration is passed to dotnet restore so that conditional PackageReferences (e.g. Condition=\"'$(Configuration)' == 'Debug'\") are evaluated correctly." };
+            specVersion.AcceptOnlyFromAmong(Enum.GetValues<SpecificationVersion>().Select(SpecificationVersionHelpers.VersionString).ToArray());
 
-            RootCommand rootCommand = new RootCommand
+            //Deprecated args for backward compatibility
+            var outputDirectoryDeprecated = new Option<string>("--out", null) { Description = "(Deprecated use --output instead) The directory to write the BOM" };
+            var jsonDeprecated = new Option<bool>("--json", null) { Description = "(Deprecated use --output-format instead) Output in JSON format" };
+
+            RootCommand rootCommand = new RootCommand("A .NET Core global tool which creates CycloneDX Software Bill-of-Materials (SBOM) from .NET projects.")
             {
                 SolutionOrProjectFile,
                 framework,
                 runtime,
                 outputDirectory,
                 outputFilename,
-                json,
                 excludeDev,
                 excludetestprojects,
                 baseUrl,
@@ -86,6 +121,7 @@ namespace CycloneDX
                 enableGithubLicenses,
                 disablePackageRestore,
                 disableHashComputation,
+                includeLicenseText,
                 dotnetCommandTimeout,
                 baseIntermediateOutputPath,
                 importMetadataPath,
@@ -93,67 +129,95 @@ namespace CycloneDX
                 setName,
                 setVersion,
                 setType,
-                outputFilenameDeprecated,
-                excludeDevDeprecated,
-                scanProjectDeprecated,
+                setNugetPurl,
+                specVersion,
+                excludeFilter,
+                outputFormat,
+                configuration,
                 outputDirectoryDeprecated,
-                disableGithubLicenses
+                jsonDeprecated
             };
-            rootCommand.Description = "A .NET Core global tool which creates CycloneDX Software Bill-of-Materials (SBOM) from .NET projects.";
-
-            var nugetConfigPath = new Option<string>(new[] { "--nuget-config-path", "-ncp" },
-                "Use the enabled sources from this NuGet.config for package metadata lookup instead of the alternative repository URL and credentials.");
-            rootCommand.AddOption(nugetConfigPath);
-
-            var excludeProjectRegexes = new Option<string[]>(new[] { "--exclude-project-regex", "-epr" },
-                "Exclude matching solution project paths before following project references. Can be provided multiple times.")
+            var nugetConfigPath = new Option<string>("--nuget-config-path", "-ncp")
             {
+                Description = "Use the enabled sources from this NuGet.config for package metadata lookup instead of the alternative repository URL and credentials."
+            };
+            rootCommand.Options.Add(nugetConfigPath);
+
+            var excludeProjectRegexes = new Option<string[]>("--exclude-project-regex", "-epr")
+            {
+                Description = "Exclude matching solution project paths before following project references. Can be provided multiple times.",
                 Arity = ArgumentArity.OneOrMore
             };
-            rootCommand.AddOption(excludeProjectRegexes);
+            rootCommand.Options.Add(excludeProjectRegexes);
 
-            rootCommand.SetHandler(async (context) =>
+            ParseResult parseResult = rootCommand.Parse(args);
+
+
+            if (parseResult.Errors.Count == 0 && parseResult.GetValue(SolutionOrProjectFile) is string)
             {
+
                 RunOptions options = new RunOptions
                 {
-                    SolutionOrProjectFile = context.ParseResult.GetValueForArgument(SolutionOrProjectFile),
-                    runtime = context.ParseResult.GetValueForOption(runtime),
-                    framework = context.ParseResult.GetValueForOption(framework),
-                    outputDirectory = context.ParseResult.GetValueForOption(outputDirectory) ?? context.ParseResult.GetValueForOption(outputDirectory),
-                    outputFilename = context.ParseResult.GetValueForOption(outputFilename) ?? context.ParseResult.GetValueForOption(outputFilenameDeprecated),
-                    json = context.ParseResult.GetValueForOption(json),
-                    excludeDev = context.ParseResult.GetValueForOption(excludeDev) | context.ParseResult.GetValueForOption(excludeDevDeprecated),
-                    excludeTestProjects = context.ParseResult.GetValueForOption(excludetestprojects),
-                    baseUrl = context.ParseResult.GetValueForOption(baseUrl),
-                    baseUrlUserName = context.ParseResult.GetValueForOption(baseUrlUS),
-                    baseUrlUSP = context.ParseResult.GetValueForOption(baseUrlUSP),
-                    isPasswordClearText = context.ParseResult.GetValueForOption(isPasswordClearText),
-                    scanProjectReferences = context.ParseResult.GetValueForOption(scanProjectReferences) | context.ParseResult.GetValueForOption(scanProjectDeprecated),
-                    noSerialNumber = context.ParseResult.GetValueForOption(noSerialNumber),
-                    githubUsername = context.ParseResult.GetValueForOption(githubUsername),
-                    githubT = context.ParseResult.GetValueForOption(githubT),
-                    githubBT = context.ParseResult.GetValueForOption(githubBT),
-                    enableGithubLicenses = context.ParseResult.GetValueForOption(enableGithubLicenses),
-                    disablePackageRestore = context.ParseResult.GetValueForOption(disablePackageRestore),
-                    disableHashComputation = context.ParseResult.GetValueForOption(disableHashComputation),
-                    dotnetCommandTimeout = context.ParseResult.GetValueForOption(dotnetCommandTimeout),
-                    baseIntermediateOutputPath = context.ParseResult.GetValueForOption(baseIntermediateOutputPath),
-                    importMetadataPath = context.ParseResult.GetValueForOption(importMetadataPath),
-                    setName = context.ParseResult.GetValueForOption(setName),
-                    setVersion = context.ParseResult.GetValueForOption(setVersion),
-                    setType = context.ParseResult.GetValueForOption(setType),
-                    includeProjectReferences = context.ParseResult.GetValueForOption(includeProjectReferences)
+                    SolutionOrProjectFile = parseResult.GetValue(SolutionOrProjectFile),
+                    runtime = parseResult.GetValue(runtime),
+                    framework = parseResult.GetValue(framework),
+                    outputDirectory = parseResult.GetValue(outputDirectory) ?? parseResult.GetValue(outputDirectoryDeprecated),
+                    outputFilename = parseResult.GetValue(outputFilename),
+                    excludeDev = parseResult.GetValue(excludeDev),
+                    excludeTestProjects = parseResult.GetValue(excludetestprojects),
+                    baseUrl = parseResult.GetValue(baseUrl),
+                    baseUrlUserName = ResolveCredential(parseResult.GetValue(baseUrlUS), "CYCLONEDX_NUGET_USERNAME"),
+                    baseUrlUSP = ResolveCredential(parseResult.GetValue(baseUrlUSP), "CYCLONEDX_NUGET_PASSWORD"),
+                    isPasswordClearText = parseResult.GetValue(isPasswordClearText),
+                    scanProjectReferences = parseResult.GetValue(scanProjectReferences),
+                    noSerialNumber = parseResult.GetValue(noSerialNumber),
+                    githubUsername = ResolveCredential(parseResult.GetValue(githubUsername), "CYCLONEDX_GITHUB_USERNAME"),
+                    githubT = ResolveCredential(parseResult.GetValue(githubT), "CYCLONEDX_GITHUB_TOKEN"),
+                    githubBT = ResolveCredential(parseResult.GetValue(githubBT), "CYCLONEDX_GITHUB_BEARER_TOKEN", "GITHUB_TOKEN"),
+                    enableGithubLicenses = parseResult.GetValue(enableGithubLicenses),
+                    disablePackageRestore = parseResult.GetValue(disablePackageRestore),
+                    disableHashComputation = parseResult.GetValue(disableHashComputation),
+                    includeLicenseText = parseResult.GetValue(includeLicenseText),
+                    dotnetCommandTimeout = parseResult.GetValue(dotnetCommandTimeout),
+                    baseIntermediateOutputPath = parseResult.GetValue(baseIntermediateOutputPath),
+                    importMetadataPath = parseResult.GetValue(importMetadataPath),
+                    setName = parseResult.GetValue(setName),
+                    setVersion = parseResult.GetValue(setVersion),
+                    setType = parseResult.GetValue(setType),
+                    setNugetPurl = parseResult.GetValue(setNugetPurl),
+                    includeProjectReferences = parseResult.GetValue(includeProjectReferences),
+                    DependencyExcludeFilter = parseResult.GetValue(excludeFilter),
+                    outputFormat = parseResult.GetValue(jsonDeprecated) ? OutputFileFormat.Json : parseResult.GetValue(outputFormat),
+                    configuration = parseResult.GetValue(configuration),
+                    specVersion = parseResult.GetValue(specVersion) != null
+                        ? SpecificationVersionHelpers.Version(parseResult.GetValue(specVersion))
+                        : null
                 };
 
-                options.nugetConfigPath = context.ParseResult.GetValueForOption(nugetConfigPath);
-                options.excludeProjectRegexes = context.ParseResult.GetValueForOption(excludeProjectRegexes);
+                WarnIfCredentialPassedAsCLIArg(parseResult.GetValue(baseUrlUS),       "--baseUrlUsername",       "CYCLONEDX_NUGET_USERNAME");
+                WarnIfCredentialPassedAsCLIArg(parseResult.GetValue(baseUrlUSP),      "--baseUrlUserPassword",   "CYCLONEDX_NUGET_PASSWORD");
+                WarnIfCredentialPassedAsCLIArg(parseResult.GetValue(githubUsername),  "--github-username",       "CYCLONEDX_GITHUB_USERNAME");
+                WarnIfCredentialPassedAsCLIArg(parseResult.GetValue(githubT),         "--github-token",          "CYCLONEDX_GITHUB_TOKEN");
+                WarnIfCredentialPassedAsCLIArg(parseResult.GetValue(githubBT),        "--github-bearer-token",   "CYCLONEDX_GITHUB_BEARER_TOKEN");
 
+                options.nugetConfigPath = parseResult.GetValue(nugetConfigPath);
+                options.excludeProjectRegexes = parseResult.GetValue(excludeProjectRegexes);
                 Runner runner = new Runner();
                 var taskStatus = await runner.HandleCommandAsync(options);
-                context.ExitCode = taskStatus;
+                return taskStatus;
+            }
+            else if (parseResult.Errors.Count == 0)
+            {
+                return parseResult.Invoke();
+            }
+            foreach (ParseError parseError in parseResult.Errors)
+            {
+                Console.Error.WriteLine(parseError.Message);
+            }
+            return 1;
 
-            });
-            return Task.FromResult(rootCommand.Invoke(args));
+
+
         }
     }
 }

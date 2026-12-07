@@ -21,6 +21,7 @@ using System.Diagnostics.Contracts;
 using System.IO;
 using System.IO.Abstractions;
 using System.Security.Cryptography;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using CycloneDX.Interfaces;
@@ -28,6 +29,7 @@ using CycloneDX.Models;
 using NuGet.Common;
 using NuGet.Configuration;
 using NuGet.Packaging;
+using NuGet.Packaging.Core;
 using NuGet.Packaging.Licenses;
 using NuGet.Protocol;
 using NuGet.Protocol.Core.Types;
@@ -49,6 +51,7 @@ namespace CycloneDX.Services
         private readonly IFileSystem _fileSystem;
         private readonly List<string> _packageCachePaths;
         private readonly bool _disableHashComputation;
+        private readonly bool _includeLicenseText;
 
         // Used in local files
         private const string _nuspecExtension = ".nuspec";
@@ -61,8 +64,9 @@ namespace CycloneDX.Services
             List<string> packageCachePaths,
             IGithubService githubService,
             ILogger logger,
-            bool disableHashComputation
-        ) : this(nugetInput, fileSystem, packageCachePaths, githubService, logger, disableHashComputation, null)
+            bool disableHashComputation,
+            bool includeLicenseText = false
+        ) : this(nugetInput, fileSystem, packageCachePaths, githubService, logger, disableHashComputation, null, includeLicenseText)
         {
         }
 
@@ -73,12 +77,14 @@ namespace CycloneDX.Services
             IGithubService githubService,
             ILogger logger,
             bool disableHashComputation,
-            NugetPackageSources packageSources)
+            NugetPackageSources packageSources,
+            bool includeLicenseText)
         {
             _fileSystem = fileSystem;
             _packageCachePaths = packageCachePaths;
             _githubService = githubService;
             _disableHashComputation = disableHashComputation;
+            _includeLicenseText = includeLicenseText;
             _logger = logger;
 
             _packageSources = packageSources ?? new NugetPackageSources(SetupNugetRepository(nugetInput));
@@ -88,23 +94,27 @@ namespace CycloneDX.Services
 
         internal string GetCachedNuspecFilename(string name, string version)
         {
+            return GetCachedNupkgFilename(name, version, name.ToLowerInvariant() + _nuspecExtension);
+        }
+
+        internal string GetCachedNupkgFilename(string name, string version, string fileName)
+        {
             if (string.IsNullOrEmpty(name) || string.IsNullOrEmpty(version)) { return null; }
 
             var lowerName = name.ToLowerInvariant();
-            string nuspecFilename = null;
+            var lowerVersion = version.ToLowerInvariant();
 
             foreach (var packageCachePath in _packageCachePaths)
             {
-                var currentDirectory = _fileSystem.Path.Combine(packageCachePath, lowerName, NormalizeVersion(version));
-                var currentFilename = _fileSystem.Path.Combine(currentDirectory, lowerName + _nuspecExtension);
+                var currentDirectory = _fileSystem.Path.Combine(packageCachePath, lowerName, NormalizeVersion(lowerVersion));
+                var currentFilename = _fileSystem.Path.Combine(currentDirectory, fileName);
                 if (_fileSystem.File.Exists(currentFilename))
                 {
-                    nuspecFilename = currentFilename;
-                    break;
+                    return currentFilename;
                 }
             }
 
-            return nuspecFilename;
+            return null;
         }
 
         /// <summary>
@@ -123,6 +133,78 @@ namespace CycloneDX.Services
             }
 
             return version;
+        }
+
+        /// <summary>
+        /// Converts Git SCP-like URLs to IRI / .NET URI parse-able equivalent.
+        /// </summary>
+        /// <param name="input">The VCS URI to normalize.</param>
+        /// <returns>A string parseable by Uri.Parse, otherwise null.</returns>
+        private string NormalizeUri(string input)
+        {
+            const string FALLBACK_SCHEME = "https://";
+
+            if (string.IsNullOrWhiteSpace(input)) { return null; }
+
+            UriCreationOptions ops = new UriCreationOptions();
+
+            input = input.Trim();
+
+            if (Uri.TryCreate(input, ops, out var result))
+            {
+                return result.ToString();
+            }
+
+            // Locate the main parts of the 'SCP-like' Git URL
+            // https://git-scm.com/docs/git-clone#_git_urls
+            // 1. Optional user
+            // 2. Host
+            // 3. Path
+            int colonLocation = input.IndexOf(':');
+            if (colonLocation == -1)
+            {
+                // Uri.Parse can fail in the absense of colons AND the absense of a scheme.
+                // Add the fallback scheme to see if Uri.Parse can then interpret.
+                return NormalizeUri($"{FALLBACK_SCHEME}{input}");
+            }
+
+            var userAndHostPart = input.Substring(0, colonLocation);
+            var pathPart = input.Substring(colonLocation + 1, input.Length - 1 - userAndHostPart.Length);
+
+            var tokens = userAndHostPart.Split('@');
+            if (tokens.Length != 2)
+            {
+                // More than 1 @ would be invalid. No @ would probably have parsed ok by .NET.
+                return null;
+            }
+
+            var user = tokens[0];
+            var host = tokens[1];
+
+            var sb = new StringBuilder();
+            sb.Append(FALLBACK_SCHEME); // Assume this is the scheme which caused the parsing issue.
+
+            if (!string.IsNullOrEmpty(user))
+            {
+                sb.Append(user);
+                sb.Append(":@");
+            }
+
+            sb.Append(host);
+
+            if (!pathPart.StartsWith('/'))
+            {
+                sb.Append("/");
+            }
+
+            sb.Append(pathPart);
+
+            if (Uri.TryCreate(sb.ToString(), ops, out var adapted))
+            {
+                return adapted.ToString();
+            }
+
+            return null;
         }
 
         private SourceRepository SetupNugetRepository(NugetInputModel nugetInput)
@@ -197,25 +279,58 @@ namespace CycloneDX.Services
             {
                 Action<NuGetLicense> licenseProcessor = delegate (NuGetLicense nugetLicense)
                 {
+                    var identifier = nugetLicense?.Identifier?.Trim();
                     var license = new License();
-                    license.Id = nugetLicense.Identifier;
-                    license.Name = license.Id == null ? nugetLicense.Identifier : null;
+
+                    // UNLICENSED is not a valid SPDX license id, so emit as name instead.
+                    // (Avoids generating invalid CycloneDX output like <id>UNLICENSED</id>.)
+                    if (!string.IsNullOrEmpty(identifier) &&
+                        string.Equals(identifier, "UNLICENSED", StringComparison.OrdinalIgnoreCase))
+                    {
+                        license.Name = "UNLICENSED";
+                    }
+                    else
+                    {
+                        license.Id = identifier;
+                    }
+
                     component.Licenses ??= new List<LicenseChoice>();
                     component.Licenses.Add(new LicenseChoice { License = license });
                 };
+
                 licenseMetadata.LicenseExpression.OnEachLeafNode(licenseProcessor, null);
             }
             else if (_githubService == null)
             {
-                var licenseUrl = nuspecModel.nuspecReader.GetLicenseUrl();
-                var license = new License { Name = "Unknown - See URL", Url = licenseUrl };
-                component.Licenses = new List<LicenseChoice> { new LicenseChoice { License = license } };
+                License license = null;
+
+                if (_includeLicenseText)
+                {
+                    license = await TryGetLicenseFileAsync(licenseMetadata, name, version).ConfigureAwait(false);
+                }
+
+                if (license == null)
+                {
+                    var licenseUrl = nuspecModel.nuspecReader.GetLicenseUrl();
+                    if (!string.IsNullOrEmpty(licenseUrl)
+                        && !licenseUrl.StartsWith("https://aka.ms/deprecateLicenseUrl", StringComparison.OrdinalIgnoreCase))
+                    {
+                        license = new License { Name = "Unknown - See URL", Url = licenseUrl.Trim() };
+                    }
+                }
+
+                if (license != null)
+                {
+                    component.Licenses ??= new List<LicenseChoice>();
+                    component.Licenses.Add(new LicenseChoice { License = license });
+                }
             }
             else
             {
                 License license = null;
                 var licenseUrl = nuspecModel.nuspecReader.GetLicenseUrl();
-                if (!string.IsNullOrEmpty(licenseUrl))
+                if (!string.IsNullOrEmpty(licenseUrl)
+                    && !licenseUrl.StartsWith("https://aka.ms/deprecateLicenseUrl", StringComparison.OrdinalIgnoreCase))
                 {
                     license = await _githubService.GetLicenseAsync(licenseUrl).ConfigureAwait(false);
                 }
@@ -226,7 +341,7 @@ namespace CycloneDX.Services
                     var repository = nuspecModel.nuspecReader.GetRepositoryMetadata();
                     if (repository != null && !string.IsNullOrWhiteSpace(repository.Url))
                     {
-                        if (!string.IsNullOrWhiteSpace(repository.Commit))
+                        if (!string.IsNullOrWhiteSpace(repository.Commit) && IsSafeCommitRef(repository.Commit))
                         {
                             license = await _githubService.GetLicenseAsync($"{repository.Url}/blob/{repository.Commit}/licence").ConfigureAwait(false);
                         }
@@ -243,6 +358,11 @@ namespace CycloneDX.Services
                     {
                         license = await _githubService.GetLicenseAsync(project).ConfigureAwait(false);
                     }
+                }
+
+                if (license == null && _includeLicenseText)
+                {
+                    license = await TryGetLicenseFileAsync(licenseMetadata, name, version).ConfigureAwait(false);
                 }
 
                 if (license != null)
@@ -264,7 +384,7 @@ namespace CycloneDX.Services
 
             // Source: https://docs.microsoft.com/de-de/nuget/reference/nuspec#repository
             var repoMeta = nuspecModel.nuspecReader.GetRepositoryMetadata();
-            var vcsUrl = repoMeta?.Url;
+            var vcsUrl = NormalizeUri(repoMeta?.Url);
             if (!string.IsNullOrEmpty(vcsUrl))
             {
                 var externalReference = new ExternalReference
@@ -285,9 +405,46 @@ namespace CycloneDX.Services
             return component;
         }
 
+        private async Task<License> TryGetLicenseFileAsync(LicenseMetadata licenseMetadata, string name, string version)
+        {
+            if (licenseMetadata == null || licenseMetadata.Type != LicenseType.File || string.IsNullOrEmpty(licenseMetadata.License))
+            {
+                return null;
+            }
+
+            string licensePath = GetCachedNupkgFilename(name, version, licenseMetadata.License);
+
+            if (licensePath == null)
+            {
+                return null;
+            }
+
+            string extension = _fileSystem.Path.GetExtension(licensePath)?.ToLowerInvariant();
+
+            string contentType =  extension switch
+            {
+                ".md" => "text/markdown",
+                ".txt" or "" or null => "text/plain",
+                _  => "application/octet-stream",
+            };
+
+            byte[] licenseContent = await _fileSystem.File.ReadAllBytesAsync(licensePath).ConfigureAwait(false);
+
+            return new License
+            {
+                Name = $"{name} License",
+                Text = new AttachedText
+                {
+                    ContentType = contentType,
+                    Encoding = "base64",
+                    Content = Convert.ToBase64String(licenseContent),
+                }
+            };
+        }
+
         private static Component SetupComponentProperties(Component component, NuspecModel nuspecModel)
         {
-            component.Author = nuspecModel.nuspecReader.GetAuthors();
+            component.Authors = new List<OrganizationalContact> { new OrganizationalContact { Name = nuspecModel.nuspecReader.GetAuthors() } };
             component.Copyright = nuspecModel.nuspecReader.GetCopyright();
             // this prevents empty copyright values in the JSON BOM
             if (string.IsNullOrEmpty(component.Copyright))
@@ -334,7 +491,7 @@ namespace CycloneDX.Services
                         nuspecModel.hashBytes = ComputeSha215Hash(packageStream);
                     }
                 }
-                catch (Exception e)
+                catch (Exception e) when (e is InvalidDataException or FileNotFoundException)
                 {
                     throw new InvalidOperationException($"An error occurred while trying to get the nuspec for '{name}.{version}'. Inner exception message: {e.Message}", e);
                 }
@@ -380,6 +537,24 @@ namespace CycloneDX.Services
             Contract.Requires(DotnetDependency != null);
             return await GetComponentAsync(DotnetDependency.Name, DotnetDependency.Version, DotnetDependency.Scope)
                 .ConfigureAwait(false);
+        }
+
+        /// <summary>
+        /// Returns true if <paramref name="commitRef"/> contains only characters that are safe to
+        /// interpolate into a URL path segment (hex digits, letters, digits, hyphens, underscores
+        /// and dots). This rejects values that contain URL metacharacters such as '?', '#', '%',
+        /// '@', ':', '/', or whitespace that could be used to inject query strings or path
+        /// traversal sequences into downstream HTTP requests.
+        /// </summary>
+        internal static bool IsSafeCommitRef(string commitRef)
+        {
+            if (string.IsNullOrEmpty(commitRef)) return false;
+            foreach (var c in commitRef)
+            {
+                if (!char.IsLetterOrDigit(c) && c != '-' && c != '_' && c != '.')
+                    return false;
+            }
+            return true;
         }
     }
 }
